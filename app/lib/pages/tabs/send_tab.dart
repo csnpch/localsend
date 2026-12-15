@@ -1,10 +1,12 @@
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/model/send_mode.dart';
 import 'package:localsend_app/pages/device_details_page.dart';
 import 'package:localsend_app/pages/selected_files_page.dart';
+import 'package:localsend_app/pages/send_all_media_page.dart';
 import 'package:localsend_app/pages/tabs/send_tab_vm.dart';
 import 'package:localsend_app/pages/troubleshoot_page.dart';
 import 'package:localsend_app/provider/animation_provider.dart';
@@ -68,19 +70,28 @@ class SendTab extends StatelessWidget {
                 outerVerticalPadding: 10,
                 childPadding: 10,
                 minChildWidth: buttonWidth,
-                children: pickerOptions.map((option) {
-                  return BigButton(
-                    icon: option.icon,
-                    label: option.label,
-                    filled: false,
-                    onTap: () async => ref.global.dispatchAsync(
-                      PickFileAction(
-                        option: option,
-                        context: context,
+                children: [
+                  ...pickerOptions.map((option) {
+                    return BigButton(
+                      icon: option.icon,
+                      label: option.label,
+                      filled: false,
+                      onTap: () async => ref.global.dispatchAsync(
+                        PickFileAction(
+                          option: option,
+                          context: context,
+                        ),
                       ),
+                    );
+                  }),
+                  if (defaultTargetPlatform == TargetPlatform.android)
+                    BigButton(
+                      icon: Icons.perm_media,
+                      label: 'ส่งมีเดียทั้งหมด',
+                      filled: false,
+                      onTap: () async => await context.push(() => const SendAllMediaPage()),
                     ),
-                  );
-                }).toList(),
+                ],
               ),
             ] else ...[
               Card(
