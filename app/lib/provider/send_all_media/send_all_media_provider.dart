@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:localsend_app/provider/send_all_media/media_batch_sender.dart';
 import 'package:localsend_app/provider/send_all_media/media_library.dart';
 import 'package:localsend_app/provider/send_all_media/send_history_store.dart';
@@ -13,8 +16,11 @@ const sendAllMediaBatchSize = 100;
 
 const _maxLogLines = 100;
 
-/// How often a batch is retried while the receiver is still busy, e.g. finishing the previous session.
+/// After this many busy answers in a row the receiver is assumed to be stuck with a session that cannot be
+/// cancelled from here (it has no timeout), so the user is told to restart it. The run keeps waiting meanwhile.
 const sendAllMediaBusyRetries = 5;
+
+const _maxRetryDelay = Duration(seconds: 30);
 
 enum SendAllMediaStatus { idle, loading, running, pausing, paused, done, error }
 
@@ -28,6 +34,9 @@ class SendAllMediaState {
   final String? errorMessage;
   final bool limitedAccess;
 
+  /// Why the run is waiting before it tries the current batch again, null while it is not waiting.
+  final String? waitingReason;
+
   /// What happened, newest last, for troubleshooting.
   final List<String> log;
 
@@ -40,6 +49,7 @@ class SendAllMediaState {
     this.batch = 0,
     this.errorMessage,
     this.limitedAccess = false,
+    this.waitingReason,
     this.log = const [],
   });
 
@@ -54,6 +64,7 @@ class SendAllMediaState {
     int? batch,
     String? Function()? errorMessage,
     bool? limitedAccess,
+    String? Function()? waitingReason,
     List<String>? log,
   }) {
     return SendAllMediaState(
@@ -65,6 +76,7 @@ class SendAllMediaState {
       batch: batch ?? this.batch,
       errorMessage: errorMessage != null ? errorMessage() : this.errorMessage,
       limitedAccess: limitedAccess ?? this.limitedAccess,
+      waitingReason: waitingReason != null ? waitingReason() : this.waitingReason,
       log: log ?? this.log,
     );
   }
@@ -74,11 +86,16 @@ final sendAllMediaProvider = NotifierProvider<SendAllMediaNotifier, SendAllMedia
 
 /// Sends every photo and video to one device, batch after batch,
 /// skipping what the history says was already sent to that device.
+///
+/// A batch that confirms nothing (receiver busy, connection lost, receiver gone) is retried with a growing delay
+/// until it goes through or the user pauses, so a flaky network or a receiver restart does not end the run.
 class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
-  final Duration busyRetryDelay;
+  /// The delay before the first retry of a batch; it doubles with every retry, up to 30 seconds.
+  final Duration retryDelay;
   bool _pauseRequested = false;
+  Completer<void>? _wait;
 
-  SendAllMediaNotifier({this.busyRetryDelay = const Duration(seconds: 2)});
+  SendAllMediaNotifier({this.retryDelay = const Duration(seconds: 2)});
 
   @override
   SendAllMediaState init() => const SendAllMediaState();
@@ -129,7 +146,8 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
       );
       _log('พบ ${all.length} ไฟล์ ส่งแล้ว ${state.sent}');
 
-      var busyRetries = 0;
+      var retries = 0;
+      var busyInARow = 0;
       while (true) {
         if (_pauseRequested) {
           _setPaused();
@@ -143,7 +161,7 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
           return;
         }
 
-        if (busyRetries == 0) {
+        if (retries == 0) {
           state = state.copyWith(batch: state.batch + 1);
         }
         final confirmed = <String>{};
@@ -185,33 +203,29 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
           return;
         }
 
-        if (result.receiverBusy && confirmed.isEmpty) {
-          if (busyRetries < sendAllMediaBusyRetries) {
-            busyRetries++;
-            _log('เครื่องปลายทางไม่ว่าง ลองใหม่ครั้งที่ $busyRetries');
-            // The receiver may still hold a session of ours whose cancel did not arrive.
-            await _cancelOpenRemoteSessions(target);
-            await Future<void>.delayed(busyRetryDelay);
-            continue;
-          }
+        final allUnreadable = result.unreadable.length == next.length;
+        if (confirmed.isEmpty && !allUnreadable) {
+          retries++;
+          busyInARow = result.receiverBusy ? busyInARow + 1 : 0;
+          final reason = result.error ?? 'ส่งไม่สำเร็จ';
           state = state.copyWith(
-            status: SendAllMediaStatus.error,
-            errorMessage: () => 'เครื่องปลายทางไม่ว่าง (${result.error}) ถ้ายังเป็นอยู่ ให้ปิดแล้วเปิด LocalSend บนเครื่องปลายทางใหม่',
+            waitingReason: () => busyInARow > sendAllMediaBusyRetries
+                ? 'เครื่องปลายทางไม่ว่างนานผิดปกติ ($reason) ให้ปิดแล้วเปิด LocalSend บนเครื่องปลายทางใหม่ แล้วจะส่งต่อเอง'
+                : 'ส่งไม่สำเร็จ ($reason) กำลังรอแล้วลองใหม่',
           );
-          _log('หยุด: เครื่องปลายทางไม่ว่าง');
-          return;
+          final delay = _retryDelay(retries);
+          _log('${result.receiverBusy ? 'เครื่องปลายทางไม่ว่าง ' : ''}ลองใหม่ครั้งที่ $retries ใน ${delay.inSeconds} วินาที');
+          // The receiver may still hold a session of ours whose cancel did not arrive.
+          await _cancelOpenRemoteSessions(target);
+          await _sleep(delay);
+          continue;
         }
-        busyRetries = 0;
+        retries = 0;
+        busyInARow = 0;
+        state = state.copyWith(waitingReason: () => null);
 
         skipped.addAll(next.map((a) => a.id).where((id) => !confirmed.contains(id)));
         state = state.copyWith(failedThisRun: skipped.length);
-
-        final allUnreadable = result.unreadable.length == next.length;
-        if (confirmed.isEmpty && !allUnreadable) {
-          state = state.copyWith(status: SendAllMediaStatus.error, errorMessage: () => result.error ?? 'ส่งไม่สำเร็จ');
-          _log('หยุด: ${result.error ?? 'ส่งไม่สำเร็จ'}');
-          return;
-        }
       }
     } catch (e, st) {
       _logger.warning('Send all media failed', e, st);
@@ -234,8 +248,30 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
     }
   }
 
+  Duration _retryDelay(int retry) {
+    final delay = retryDelay * pow(2, min(retry - 1, 10));
+    return delay > _maxRetryDelay ? _maxRetryDelay : delay;
+  }
+
+  /// Waits for [delay], or less when the user pauses.
+  Future<void> _sleep(Duration delay) async {
+    if (_pauseRequested) {
+      return;
+    }
+    final wait = Completer<void>();
+    _wait = wait;
+    final timer = Timer(delay, () {
+      if (!wait.isCompleted) {
+        wait.complete();
+      }
+    });
+    await wait.future;
+    timer.cancel();
+    _wait = null;
+  }
+
   void _setPaused() {
-    state = state.copyWith(status: SendAllMediaStatus.paused);
+    state = state.copyWith(status: SendAllMediaStatus.paused, waitingReason: () => null);
     _log('หยุดชั่วคราว');
   }
 
@@ -254,6 +290,10 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
     _pauseRequested = true;
     state = state.copyWith(status: SendAllMediaStatus.pausing);
     ref.read(mediaBatchSenderProvider).cancel();
+    final wait = _wait;
+    if (wait != null && !wait.isCompleted) {
+      wait.complete();
+    }
   }
 
   Future<void> resetHistory(Device target) async {

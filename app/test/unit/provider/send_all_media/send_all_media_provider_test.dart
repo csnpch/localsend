@@ -42,6 +42,9 @@ class _FakeSender implements MediaBatchSender {
   /// The first [busyTimes] calls are refused as busy.
   final int busyTimes;
 
+  /// The [failTimes] calls after those fail with a connection error before anything is confirmed.
+  final int failTimes;
+
   /// When set, the first batch confirms [confirmBeforeBlock] ids and then waits for this.
   final Completer<void>? block;
   final int confirmBeforeBlock;
@@ -64,6 +67,7 @@ class _FakeSender implements MediaBatchSender {
     this.error,
     this.unreadable = const {},
     this.busyTimes = 0,
+    this.failTimes = 0,
     this.block,
     this.confirmBeforeBlock = 0,
     this.leaveFirstSessionOpen = false,
@@ -85,6 +89,9 @@ class _FakeSender implements MediaBatchSender {
     }
     if (_calls <= busyTimes || _openRemoteSessions.isNotEmpty) {
       return const MediaBatchResult(error: 'recipientBusy', receiverBusy: true);
+    }
+    if (_calls <= busyTimes + failTimes) {
+      return const MediaBatchResult(error: 'tls handshake eof');
     }
     final unreadableHere = assets.map((a) => a.id).where(unreadable.contains).toSet();
     final readable = assets.where((a) => !unreadableHere.contains(a.id)).toList();
@@ -168,6 +175,16 @@ void main() {
   });
 
   late _FakeKeepAlive keepAlive;
+  var retryDelay = Duration.zero;
+  setUp(() => retryDelay = Duration.zero);
+
+  /// Lets the run go on until [condition] holds.
+  Future<void> until(bool Function() condition) async {
+    for (var i = 0; i < 10000 && !condition(); i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(condition(), isTrue);
+  }
 
   RefenaContainer container(MediaLibrary library, MediaBatchSender sender) {
     keepAlive = _FakeKeepAlive();
@@ -177,7 +194,7 @@ void main() {
         mediaBatchSenderProvider.overrideWithValue(sender),
         sendHistoryStoreProvider.overrideWithValue(history),
         transferKeepAliveProvider.overrideWithValue(keepAlive),
-        sendAllMediaProvider.overrideWithNotifier((ref) => SendAllMediaNotifier(busyRetryDelay: Duration.zero)),
+        sendAllMediaProvider.overrideWithNotifier((ref) => SendAllMediaNotifier(retryDelay: retryDelay)),
       ],
     );
     addTearDown(ref.disposeContainer);
@@ -227,15 +244,46 @@ void main() {
     expect(await history.load('PC'), isNot(contains('5')));
   });
 
-  test('stops with the error when a batch confirms nothing', () async {
+  test('a batch that confirms nothing is retried until paused', () async {
     final sender = _FakeSender(confirms: (_) => false, error: 'declined');
     final ref = container(_FakeLibrary(250), sender);
+
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await until(() => sender.batches.length >= 3);
+
+    final state = ref.read(sendAllMediaProvider);
+    expect(state.status, SendAllMediaStatus.running);
+    expect(state.waitingReason, contains('declined'));
+    ref.notifier(sendAllMediaProvider).pause();
+    await run;
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.paused);
+    expect(sender.batches.every((b) => b.first == '0'), isTrue);
+  });
+
+  test('a lost connection is retried and the run goes on', () async {
+    final sender = _FakeSender(failTimes: 3);
+    final ref = container(_FakeLibrary(150), sender);
 
     await ref.notifier(sendAllMediaProvider).start(_device());
 
     final state = ref.read(sendAllMediaProvider);
-    expect(state.status, SendAllMediaStatus.error);
-    expect(state.errorMessage, 'declined');
+    expect(state.status, SendAllMediaStatus.done);
+    expect(state.sent, 150);
+    expect(state.waitingReason, isNull);
+    expect(sender.batches, hasLength(5));
+  });
+
+  test('pause ends the wait before a retry at once', () async {
+    retryDelay = const Duration(hours: 1);
+    final sender = _FakeSender(failTimes: 1);
+    final ref = container(_FakeLibrary(50), sender);
+
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await until(() => ref.read(sendAllMediaProvider).waitingReason != null);
+    ref.notifier(sendAllMediaProvider).pause();
+
+    await run.timeout(const Duration(seconds: 5));
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.paused);
     expect(sender.batches, hasLength(1));
   });
 
@@ -313,14 +361,17 @@ void main() {
     expect(ref.read(sendAllMediaProvider).sent, 50);
   });
 
-  test('a receiver that stays busy stops the run', () async {
-    final sender = _FakeSender(busyTimes: 100);
+  test('a receiver that stays busy is waited for, telling to restart it', () async {
+    final sender = _FakeSender(busyTimes: sendAllMediaBusyRetries + 3);
     final ref = container(_FakeLibrary(50), sender);
 
-    await ref.notifier(sendAllMediaProvider).start(_device());
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await until(() => sender.batches.length >= sendAllMediaBusyRetries + 2);
+    expect(ref.read(sendAllMediaProvider).waitingReason, contains('ปิดแล้วเปิด LocalSend'));
 
-    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.error);
-    expect(sender.batches, hasLength(1 + sendAllMediaBusyRetries));
+    await run;
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.done);
+    expect(sender.batches, hasLength(sendAllMediaBusyRetries + 4));
   });
 
   test('a batch of only unreadable files is skipped, not fatal', () async {
@@ -363,11 +414,12 @@ void main() {
   });
 
   test('the transfer is kept alive for the whole run', () async {
-    final sender = _FakeSender(confirms: (_) => false, error: 'declined');
+    final sender = _FakeSender(failTimes: 2);
     final ref = container(_FakeLibrary(10), sender);
 
     await ref.notifier(sendAllMediaProvider).start(_device());
 
+    expect(sender.batches, hasLength(3));
     expect(keepAlive.events, ['start', 'stop']);
   });
 
@@ -387,9 +439,13 @@ void main() {
     final sender = _FakeSender(leaveFirstSessionOpen: true)..cancelReachesReceiver = false;
     final ref = container(_FakeLibrary(150), sender);
 
-    await ref.notifier(sendAllMediaProvider).start(_device());
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await until(() => sender.batches.length >= 3);
+    ref.notifier(sendAllMediaProvider).pause();
+    await run;
 
-    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.error);
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.paused);
+    expect(sender.canceledRemote.length, greaterThanOrEqualTo(2));
     expect(await history.loadPendingRemoteSessions('PC'), {'remote-1'});
   });
 

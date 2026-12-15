@@ -95,6 +95,10 @@ class _Progress extends StatelessWidget {
         const SizedBox(height: 10),
         if (state.status != SendAllMediaStatus.loading) Text('ส่งแล้ว ${state.sent} / $total · ชุดที่ ${state.batch}'),
         if (state.failedThisRun > 0) Text('ไม่สำเร็จรอบนี้ ${state.failedThisRun} ไฟล์ (จะลองใหม่รอบหน้า)'),
+        if (state.waitingReason != null) ...[
+          const SizedBox(height: 10),
+          Text(state.waitingReason!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+        ],
         if (state.limitedAccess) const _LimitedAccessHint(),
         const SizedBox(height: 20),
         const Text('อย่าปิดแอประหว่างส่ง หน้าจอจะเปิดค้างไว้ให้'),
