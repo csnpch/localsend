@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:localsend_app/model/cross_file.dart';
+import 'package:localsend_app/model/state/send/sending_file.dart';
 import 'package:localsend_app/model/state/settings_state.dart';
 import 'package:localsend_app/provider/device_info_provider.dart';
 import 'package:localsend_app/provider/file_transfer_provider.dart';
@@ -19,6 +20,8 @@ import 'package:localsend_isolates/rust/api/crypto.dart' show RsHashFileEvent;
 import 'package:localsend_isolates/rust/api/http.dart';
 import 'package:localsend_isolates/rust/api/model.dart' show PrepareUploadRequestDto, PrepareUploadResponseDto, ProtocolType;
 import 'package:localsend_isolates/rust/frb_generated.dart';
+import 'package:localsend_isolates/util/notification_strings.dart';
+import 'package:localsend_isolates/util/transfer_notification.dart';
 import 'package:mockito/mockito.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 import 'package:test/test.dart';
@@ -114,7 +117,7 @@ const _textFile = CrossFile(
   lastAccessed: null,
 );
 
-RefenaContainer _createContainer(_HttpClient client, {bool checksums = false}) {
+RefenaContainer _createContainer(_HttpClient client, {bool checksums = false, Stream<HttpUploadEvent>? uploadEvents}) {
   return RefenaContainer(
     overrides: [
       persistenceProvider.overrideWithValue(MockPersistenceService()),
@@ -123,15 +126,110 @@ RefenaContainer _createContainer(_HttpClient client, {bool checksums = false}) {
       deviceFullInfoProvider.overrideWithBuilder((_) => _createDevice(fingerprint: 'self')),
       parentIsolateProvider.overrideWithReducer(
         notifier: (_) => IsolateController(initialState: ParentIsolateState.initial(_SyncState())),
-        reducer: {IsolateDiscoveryReportOutboundAction: null},
+        reducer: {
+          IsolateDiscoveryReportOutboundAction: null,
+          if (uploadEvents != null) IsolateHttpUploadFilesAction: (state) => (state, IsolateHttpUploadActionResult(taskId: 1, events: uploadEvents)),
+        },
       ),
     ],
   );
 }
 
+/// Starts a background session for [_textFile] whose receiver accepts it as `remote-session`,
+/// and returns the session future once the upload has begun.
+Future<({Future<void> session})> _startAcceptedSession(
+  RefenaContainer ref,
+  _HttpClient client, {
+  void Function(SendingFile file)? onFileFinished,
+  void Function(String remoteSessionId)? onRemoteSession,
+}) async {
+  final session = ref
+      .notifier(sendProvider)
+      .startSession(
+        target: _createDevice(fingerprint: 'target'),
+        files: [_textFile],
+        background: true,
+        sessionId: 'local',
+        onFileFinished: onFileFinished,
+        onRemoteSession: onRemoteSession,
+      );
+  await client.prepareUploadCalled.future;
+  final fileId = client.payload!.files.keys.single;
+  client.prepareUploadResponse.complete(
+    PrepareUploadResult(
+      statusCode: 200,
+      response: PrepareUploadResponseDto(sessionId: 'remote-session', files: {fileId: 'token'}),
+    ),
+  );
+  return (session: session);
+}
+
 void main() {
   setUpAll(() {
     RustLib.initMock(api: _rustApi);
+    // No foreground service in tests.
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    TransferNotification.init(
+      NotificationStrings(
+        titleReceiving: 'receiving',
+        titleSending: 'sending',
+        remainingTimeMinutes: ({required m, required ss}) => '',
+        remainingTimeLong: ({required h, required m}) => '',
+      ),
+    );
+  });
+
+  tearDownAll(() {
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  test('reports the remote session and every confirmed file', () async {
+    final client = _HttpClient();
+    final events = StreamController<HttpUploadEvent>();
+    final ref = _createContainer(client, uploadEvents: events.stream);
+    addTearDown(ref.disposeContainer);
+    final finished = <SendingFile>[];
+    final remoteSessions = <String>[];
+
+    final (:session) = await _startAcceptedSession(ref, client, onFileFinished: finished.add, onRemoteSession: remoteSessions.add);
+    final fileId = client.payload!.files.keys.single;
+    events.add(HttpUploadFileStartedEvent(fileId: fileId));
+    events.add(HttpUploadFileFinishedEvent(fileId: fileId));
+    await events.close();
+    await session;
+
+    expect(remoteSessions, ['remote-session']);
+    expect(finished.map((f) => f.file.id), [fileId]);
+    // fully successful background session closes itself
+    expect(ref.read(sendProvider), isEmpty);
+  });
+
+  test('endSession tells the receiver to drop a session left open by a lost connection', () async {
+    final client = _HttpClient();
+    final events = StreamController<HttpUploadEvent>();
+    final ref = _createContainer(client, uploadEvents: events.stream);
+    addTearDown(ref.disposeContainer);
+
+    final (:session) = await _startAcceptedSession(ref, client);
+    events.addError(Exception('connection lost'));
+    await events.close();
+    await session;
+    expect(ref.read(sendProvider)['local']!.status, SessionStatus.finishedWithErrors);
+
+    await ref.notifier(sendProvider).endSession('local');
+
+    expect(client.canceledSessions, ['remote-session']);
+    expect(ref.read(sendProvider), isEmpty);
+  });
+
+  test('cancelRemoteSession tells the receiver to drop a session of an earlier run', () async {
+    final client = _HttpClient();
+    final ref = _createContainer(client);
+    addTearDown(ref.disposeContainer);
+
+    await ref.notifier(sendProvider).cancelRemoteSession(_createDevice(fingerprint: 'target'), 'old-remote');
+
+    expect(client.canceledSessions, ['old-remote']);
   });
 
   test('uses the given session id', () async {

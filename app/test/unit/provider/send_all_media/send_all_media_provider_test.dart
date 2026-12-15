@@ -5,6 +5,7 @@ import 'package:localsend_app/provider/send_all_media/media_batch_sender.dart';
 import 'package:localsend_app/provider/send_all_media/media_library.dart';
 import 'package:localsend_app/provider/send_all_media/send_all_media_provider.dart';
 import 'package:localsend_app/provider/send_all_media/send_history_store.dart';
+import 'package:localsend_app/provider/send_all_media/transfer_keep_alive.dart';
 import 'package:localsend_isolates/model/device.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 import 'package:test/test.dart';
@@ -35,43 +36,81 @@ class _FakeSender implements MediaBatchSender {
   /// Returned as the session error.
   final String? error;
 
+  /// Ids that cannot be read.
+  final Set<String> unreadable;
+
+  /// The first [busyTimes] calls are refused as busy.
+  final int busyTimes;
+
   /// When set, the first batch confirms [confirmBeforeBlock] ids and then waits for this.
   final Completer<void>? block;
   final int confirmBeforeBlock;
 
   final batches = <List<String>>[];
+  final canceledRemote = <String>[];
   bool cancelCalled = false;
   final firstBatchStarted = Completer<void>();
+  int _calls = 0;
 
-  _FakeSender({this.confirms = _all, this.error, this.block, this.confirmBeforeBlock = 0});
+  _FakeSender({this.confirms = _all, this.error, this.unreadable = const {}, this.busyTimes = 0, this.block, this.confirmBeforeBlock = 0});
 
   static bool _all(String id) => true;
 
   @override
-  Future<String?> send({required Device target, required List<AssetEntity> assets, required void Function(String assetId) onSent}) async {
+  Future<MediaBatchResult> send({
+    required Device target,
+    required List<AssetEntity> assets,
+    required void Function(String assetId) onSent,
+    void Function(String remoteSessionId)? onRemoteSession,
+  }) async {
+    _calls++;
     batches.add(assets.map((a) => a.id).toList());
     if (!firstBatchStarted.isCompleted) {
       firstBatchStarted.complete();
     }
+    if (_calls <= busyTimes) {
+      return const MediaBatchResult(error: 'recipientBusy', receiverBusy: true);
+    }
+    final unreadableHere = assets.map((a) => a.id).where(unreadable.contains).toSet();
+    final readable = assets.where((a) => !unreadableHere.contains(a.id)).toList();
+    if (readable.isEmpty) {
+      return MediaBatchResult(unreadable: unreadableHere);
+    }
+    onRemoteSession?.call('remote-$_calls');
     if (block != null && batches.length == 1) {
-      for (final asset in assets.take(confirmBeforeBlock)) {
+      for (final asset in readable.take(confirmBeforeBlock)) {
         onSent(asset.id);
       }
       await block!.future;
-      return 'canceled';
+      return MediaBatchResult(error: 'canceled', unreadable: unreadableHere);
     }
-    for (final asset in assets) {
+    for (final asset in readable) {
       if (confirms(asset.id)) {
         onSent(asset.id);
       }
     }
-    return error;
+    return MediaBatchResult(error: error, unreadable: unreadableHere);
   }
 
   @override
   void cancel() {
     cancelCalled = true;
   }
+
+  @override
+  Future<void> cancelRemote(Device target, String remoteSessionId) async {
+    canceledRemote.add(remoteSessionId);
+  }
+}
+
+class _FakeKeepAlive implements TransferKeepAlive {
+  final events = <String>[];
+
+  @override
+  void start() => events.add('start');
+
+  @override
+  void stop() => events.add('stop');
 }
 
 Device _device() {
@@ -103,12 +142,17 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
+  late _FakeKeepAlive keepAlive;
+
   RefenaContainer container(MediaLibrary library, MediaBatchSender sender) {
+    keepAlive = _FakeKeepAlive();
     final ref = RefenaContainer(
       overrides: [
         mediaLibraryProvider.overrideWithValue(library),
         mediaBatchSenderProvider.overrideWithValue(sender),
         sendHistoryStoreProvider.overrideWithValue(history),
+        transferKeepAliveProvider.overrideWithValue(keepAlive),
+        sendAllMediaProvider.overrideWithNotifier((ref) => SendAllMediaNotifier(busyRetryDelay: Duration.zero)),
       ],
     );
     addTearDown(ref.disposeContainer);
@@ -231,5 +275,74 @@ void main() {
 
     expect(second.batches.single.first, '10');
     expect(ref2.read(sendAllMediaProvider).sent, 30);
+  });
+
+  test('a busy receiver is retried', () async {
+    final sender = _FakeSender(busyTimes: 2);
+    final ref = container(_FakeLibrary(50), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.done);
+    expect(sender.batches, hasLength(3));
+    expect(ref.read(sendAllMediaProvider).sent, 50);
+  });
+
+  test('a receiver that stays busy stops the run', () async {
+    final sender = _FakeSender(busyTimes: 100);
+    final ref = container(_FakeLibrary(50), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.error);
+    expect(sender.batches, hasLength(1 + sendAllMediaBusyRetries));
+  });
+
+  test('a batch of only unreadable files is skipped, not fatal', () async {
+    final sender = _FakeSender(unreadable: {for (var i = 0; i < 100; i++) '$i'});
+    final ref = container(_FakeLibrary(250), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    final state = ref.read(sendAllMediaProvider);
+    expect(state.status, SendAllMediaStatus.done);
+    expect(state.sent, 150);
+    expect(state.failedThisRun, 100);
+  });
+
+  test('a receiver session left by a killed app is cancelled before the run', () async {
+    await history.savePendingRemoteSession('PC', 'stale');
+    final sender = _FakeSender();
+    final ref = container(_FakeLibrary(10), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(sender.canceledRemote, ['stale']);
+    expect(await history.loadPendingRemoteSession('PC'), isNull);
+  });
+
+  test('the receiver session is remembered while a batch runs', () async {
+    final block = Completer<void>();
+    final sender = _FakeSender(block: block);
+    final ref = container(_FakeLibrary(10), sender);
+
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await sender.firstBatchStarted.future;
+    await Future<void>.delayed(Duration.zero);
+    expect(await history.loadPendingRemoteSession('PC'), 'remote-1');
+
+    ref.notifier(sendAllMediaProvider).pause();
+    block.complete();
+    await run;
+    expect(await history.loadPendingRemoteSession('PC'), isNull);
+  });
+
+  test('the transfer is kept alive for the whole run', () async {
+    final sender = _FakeSender(confirms: (_) => false, error: 'declined');
+    final ref = container(_FakeLibrary(10), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(keepAlive.events, ['start', 'stop']);
   });
 }

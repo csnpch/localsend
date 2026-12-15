@@ -19,6 +19,9 @@ class SendHistoryStore {
   /// Serializes the writes, so concurrent appends cannot interleave.
   Future<void> _pending = Future.value();
 
+  /// Files whose torn last line has already been dropped by this instance.
+  final _repaired = <String>{};
+
   SendHistoryStore(this._directory);
 
   Future<Set<String>> load(String fingerprint) async {
@@ -37,6 +40,9 @@ class SendHistoryStore {
     return _enqueue(() async {
       final file = await _file(fingerprint);
       await file.parent.create(recursive: true);
+      if (_repaired.add(file.path)) {
+        await _dropTornLine(file);
+      }
       await file.writeAsString('$assetId\n', mode: FileMode.append, flush: true);
     });
   }
@@ -50,6 +56,53 @@ class SendHistoryStore {
     });
   }
 
+  /// The receiver's session of the batch that is running, so that a run after a crash can cancel it.
+  Future<String?> loadPendingRemoteSession(String fingerprint) async {
+    await _pending;
+    final file = await _pendingFile(fingerprint);
+    if (!file.existsSync()) {
+      return null;
+    }
+    final id = (await file.readAsString()).trim();
+    return id.isEmpty ? null : id;
+  }
+
+  Future<void> savePendingRemoteSession(String fingerprint, String remoteSessionId) {
+    return _enqueue(() async {
+      final file = await _pendingFile(fingerprint);
+      await file.parent.create(recursive: true);
+      await file.writeAsString(remoteSessionId, flush: true);
+    });
+  }
+
+  Future<void> clearPendingRemoteSession(String fingerprint) {
+    return _enqueue(() async {
+      final file = await _pendingFile(fingerprint);
+      if (file.existsSync()) {
+        await file.delete();
+      }
+    });
+  }
+
+  /// Cuts a line torn by a crash, so the next append does not merge with it into a different id.
+  static Future<void> _dropTornLine(File file) async {
+    if (!file.existsSync()) {
+      return;
+    }
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty || bytes.last == 0x0A) {
+      return;
+    }
+    final keep = bytes.lastIndexOf(0x0A) + 1;
+    final raf = await file.open(mode: FileMode.append);
+    try {
+      await raf.truncate(keep);
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+  }
+
   Future<void> _enqueue(Future<void> Function() action) {
     final result = _pending.then((_) => action());
     // A failed write must not block the following ones.
@@ -58,7 +111,12 @@ class SendHistoryStore {
   }
 
   Future<File> _file(String fingerprint) async {
-    final safeName = fingerprint.replaceAll(RegExp('[^A-Za-z0-9]'), '_');
-    return File(p.join((await _directory()).path, 'sent_$safeName.txt'));
+    return File(p.join((await _directory()).path, 'sent_${_safeName(fingerprint)}.txt'));
   }
+
+  Future<File> _pendingFile(String fingerprint) async {
+    return File(p.join((await _directory()).path, 'pending_${_safeName(fingerprint)}.txt'));
+  }
+
+  static String _safeName(String fingerprint) => fingerprint.replaceAll(RegExp('[^A-Za-z0-9]'), '_');
 }

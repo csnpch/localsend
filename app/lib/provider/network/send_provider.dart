@@ -96,6 +96,7 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
     String? sessionId,
     bool? createChecksums,
     void Function(SendingFile file)? onFileFinished,
+    void Function(String remoteSessionId)? onRemoteSession,
   }) async {
     final id = sessionId ?? _uuid.v4();
     if (onFileFinished != null) {
@@ -107,6 +108,7 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
       background: background,
       sessionId: id,
       createChecksums: createChecksums ?? ref.read(settingsProvider).createChecksums,
+      onRemoteSession: onRemoteSession,
     );
   }
 
@@ -116,6 +118,7 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
     required bool background,
     required String sessionId,
     required bool createChecksums,
+    void Function(String remoteSessionId)? onRemoteSession,
   }) async {
     // Pinned to the device the user picked, so the request is not sent at all
     // if someone else answers on that address.
@@ -421,6 +424,7 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
             remoteSessionId: remoteSessionId,
           ),
         );
+        onRemoteSession?.call(remoteSessionId);
       } catch (e) {
         state = state.updateSession(
           sessionId: sessionId,
@@ -812,6 +816,27 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
 
     // finally, close session locally
     closeSession(sessionId);
+  }
+
+  /// Like [cancelSession], but completes once the receiver has been told,
+  /// so that a following session is not refused because this one is still open there.
+  Future<void> endSession(String sessionId) async {
+    final sessionState = state[sessionId];
+    if (sessionState == null) {
+      return;
+    }
+    _cancelRunningRequests(sessionState);
+    closeSession(sessionId);
+    final remoteSessionId = sessionState.remoteSessionId;
+    if (remoteSessionId != null) {
+      await _notifyReceiverCancel(sessionState.target, remoteSessionId);
+    }
+  }
+
+  /// Tells [target] to drop its session [remoteSessionId], e.g. one left open by an app that was killed.
+  /// Errors are only logged.
+  Future<void> cancelRemoteSession(Device target, String remoteSessionId) {
+    return _notifyReceiverCancel(target, remoteSessionId);
   }
 
   /// Tells [target] that its session [remoteSessionId] is canceled.

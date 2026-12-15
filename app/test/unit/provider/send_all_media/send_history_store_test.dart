@@ -67,4 +67,26 @@ void main() {
     expect(entries.single.parent.path, dir.path);
     expect(await store.load('../x/y'), {'1'});
   });
+
+  test('an append after a torn line does not merge with it', () async {
+    await store.markSent('AB', '0');
+    final file = dir.listSync().whereType<File>().single;
+    file.writeAsStringSync('1\n2\n3');
+
+    await SendHistoryStore(() async => dir).markSent('AB', '4');
+
+    expect(await store.load('AB'), {'1', '2', '4'});
+  });
+
+  test('pending remote session per device', () async {
+    expect(await store.loadPendingRemoteSession('AB'), isNull);
+
+    await store.savePendingRemoteSession('AB', 'r1');
+    expect(await store.loadPendingRemoteSession('AB'), 'r1');
+    expect(await store.loadPendingRemoteSession('CD'), isNull);
+    expect(await store.load('AB'), isEmpty);
+
+    await store.clearPendingRemoteSession('AB');
+    expect(await store.loadPendingRemoteSession('AB'), isNull);
+  });
 }
