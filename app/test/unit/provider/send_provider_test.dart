@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:localsend_app/model/cross_file.dart';
 import 'package:localsend_app/model/state/settings_state.dart';
@@ -12,7 +13,9 @@ import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:localsend_isolates/isolate.dart';
 import 'package:localsend_isolates/model/device.dart';
 import 'package:localsend_isolates/model/file_type.dart';
+import 'package:localsend_isolates/model/session_status.dart';
 import 'package:localsend_isolates/rust/api/cancel.dart';
+import 'package:localsend_isolates/rust/api/crypto.dart' show RsHashFileEvent;
 import 'package:localsend_isolates/rust/api/http.dart';
 import 'package:localsend_isolates/rust/api/model.dart' show PrepareUploadRequestDto, PrepareUploadResponseDto, ProtocolType;
 import 'package:localsend_isolates/rust/frb_generated.dart';
@@ -25,15 +28,21 @@ import '../../mocks.mocks.dart';
 class _SyncState extends Fake implements SyncState {}
 
 class _Settings extends Fake implements SettingsState {
+  final bool checksums;
+
+  _Settings({this.checksums = false});
+
   @override
-  bool get createChecksums => false;
+  bool get createChecksums => checksums;
 }
 
 class _TestSettingsService extends SettingsService {
-  _TestSettingsService(super.persistence);
+  final bool checksums;
+
+  _TestSettingsService(super.persistence, {this.checksums = false});
 
   @override
-  SettingsState init() => _Settings();
+  SettingsState init() => _Settings(checksums: checksums);
 }
 
 class _CancellationToken extends Fake implements RsCancellationToken {
@@ -42,8 +51,16 @@ class _CancellationToken extends Fake implements RsCancellationToken {
 }
 
 class _RustLibApi extends Fake implements RustLibApi {
+  int hashCalls = 0;
+
   @override
   RsCancellationToken crateApiCancelCreateCancellationToken() => _CancellationToken();
+
+  @override
+  Stream<RsHashFileEvent> crateApiCryptoHashFile({String? path, int? fileDescriptor, Uint8List? bytes, required RsCancellationToken cancelToken}) {
+    hashCalls++;
+    return Stream.error(UnsupportedError('no hashing in tests'));
+  }
 }
 
 /// A client whose prepare-upload request is answered by the test.
@@ -83,9 +100,107 @@ class _HttpClientCollection extends Fake implements HttpClientCollection {
   RsHttpClient pinnedTo(String fingerprint) => client;
 }
 
+final _rustApi = _RustLibApi();
+
+const _textFile = CrossFile(
+  name: 'a.txt',
+  fileType: FileType.text,
+  size: 1,
+  thumbnail: null,
+  asset: null,
+  path: null,
+  bytes: [97],
+  lastModified: null,
+  lastAccessed: null,
+);
+
+RefenaContainer _createContainer(_HttpClient client, {bool checksums = false}) {
+  return RefenaContainer(
+    overrides: [
+      persistenceProvider.overrideWithValue(MockPersistenceService()),
+      settingsProvider.overrideWithNotifier((ref) => _TestSettingsService(MockPersistenceService(), checksums: checksums)),
+      httpProvider.overrideWithBuilder((_) => _HttpClientCollection(client)),
+      deviceFullInfoProvider.overrideWithBuilder((_) => _createDevice(fingerprint: 'self')),
+      parentIsolateProvider.overrideWithReducer(
+        notifier: (_) => IsolateController(initialState: ParentIsolateState.initial(_SyncState())),
+        reducer: {IsolateDiscoveryReportOutboundAction: null},
+      ),
+    ],
+  );
+}
+
 void main() {
   setUpAll(() {
-    RustLib.initMock(api: _RustLibApi());
+    RustLib.initMock(api: _rustApi);
+  });
+
+  test('uses the given session id', () async {
+    final client = _HttpClient();
+    final ref = _createContainer(client);
+    addTearDown(ref.disposeContainer);
+
+    final session = ref
+        .notifier(sendProvider)
+        .startSession(
+          target: _createDevice(fingerprint: 'target'),
+          files: [_textFile],
+          background: true,
+          sessionId: 'fixed',
+        );
+
+    await client.prepareUploadCalled.future;
+    expect(ref.read(sendProvider).keys, ['fixed']);
+
+    client.prepareUploadResponse.completeError(RsHttpClientError.statusCode(status: 403, message: 'declined'));
+    await session;
+    expect(ref.read(sendProvider)['fixed']!.status, SessionStatus.declined);
+  });
+
+  test('createChecksums false skips hashing even when the setting is on', () async {
+    final client = _HttpClient();
+    final ref = _createContainer(client, checksums: true);
+    addTearDown(ref.disposeContainer);
+    final hashCallsBefore = _rustApi.hashCalls;
+
+    final session = ref
+        .notifier(sendProvider)
+        .startSession(
+          target: _createDevice(fingerprint: 'target'),
+          files: [_textFile],
+          background: true,
+          sessionId: 'no-hash',
+          createChecksums: false,
+        );
+
+    await client.prepareUploadCalled.future;
+    expect(_rustApi.hashCalls, hashCallsBefore);
+    expect(client.payload!.files.values.single.sha256, isNull);
+
+    ref.notifier(sendProvider).cancelSession('no-hash');
+    client.prepareUploadResponse.complete(const PrepareUploadResult(statusCode: 204, response: null));
+    await session;
+  });
+
+  test('the checksum setting still hashes without the override', () async {
+    final client = _HttpClient();
+    final ref = _createContainer(client, checksums: true);
+    addTearDown(ref.disposeContainer);
+    final hashCallsBefore = _rustApi.hashCalls;
+
+    final session = ref
+        .notifier(sendProvider)
+        .startSession(
+          target: _createDevice(fingerprint: 'target'),
+          files: [_textFile],
+          background: true,
+        );
+
+    await client.prepareUploadCalled.future;
+    expect(_rustApi.hashCalls, hashCallsBefore + 1);
+
+    ref.notifier(sendProvider).cancelSession(ref.read(sendProvider).keys.single);
+    client.prepareUploadResponse.complete(const PrepareUploadResult(statusCode: 204, response: null));
+    await session;
   });
 
   test('Should cancel the remote session when the prepare-upload response arrives after a local cancel', () async {

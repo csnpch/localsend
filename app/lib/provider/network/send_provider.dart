@@ -59,6 +59,10 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
   /// Session ID -> Cancel token
   final _prepareUploadCancelTokens = <String, rust_cancel.RsCancellationToken>{};
 
+  /// Called for every file the receiver confirmed.
+  /// Session ID -> Callback
+  final _fileFinishedCallbacks = <String, void Function(SendingFile file)>{};
+
   @override
   Map<String, SendSessionState> init() {
     return {};
@@ -89,12 +93,33 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
     required Device target,
     required List<CrossFile> files,
     required bool background,
+    String? sessionId,
+    bool? createChecksums,
+    void Function(SendingFile file)? onFileFinished,
+  }) async {
+    final id = sessionId ?? _uuid.v4();
+    if (onFileFinished != null) {
+      _fileFinishedCallbacks[id] = onFileFinished;
+    }
+    await _startSession(
+      target: target,
+      files: files,
+      background: background,
+      sessionId: id,
+      createChecksums: createChecksums ?? ref.read(settingsProvider).createChecksums,
+    );
+  }
+
+  Future<void> _startSession({
+    required Device target,
+    required List<CrossFile> files,
+    required bool background,
+    required String sessionId,
+    required bool createChecksums,
   }) async {
     // Pinned to the device the user picked, so the request is not sent at all
     // if someone else answers on that address.
     final client = ref.read(httpProvider).pinnedTo(target.fingerprint);
-    final sessionId = _uuid.v4();
-    final createChecksums = ref.read(settingsProvider).createChecksums;
 
     // The ids are assigned upfront, so the checksums calculated below
     // can be mapped back to the corresponding file.
@@ -720,6 +745,10 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
                 );
             _updateForegroundServiceProgress(sessionId);
             ref.notifier(fileTransferProvider).setStatus(sessionId: sessionId, fileId: event.fileId, status: FileStatus.finished);
+            final finishedFile = state[sessionId]?.files[event.fileId];
+            if (finishedFile != null) {
+              _fileFinishedCallbacks[sessionId]?.call(finishedFile);
+            }
           case HttpUploadFileFailedEvent():
             _logger.warning('Error while sending file ${state[sessionId]?.files[event.fileId]?.file.fileName}: ${event.error}');
             ref.notifier(fileTransferProvider).setStatus(sessionId: sessionId, fileId: event.fileId, status: FileStatus.failed);
@@ -844,6 +873,7 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
     TransferNotification.stop(sessionId);
     _hashCancelTokens.remove(sessionId)?.cancel();
     _prepareUploadCancelTokens.remove(sessionId)?.cancel();
+    _fileFinishedCallbacks.remove(sessionId);
     state = state.removeSession(ref, sessionId);
     if (sessionState.status == SessionStatus.finished && ref.read(settingsProvider).sendMode == SendMode.single) {
       // clear selected files
