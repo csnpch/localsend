@@ -56,30 +56,36 @@ class SendHistoryStore {
     });
   }
 
-  /// The receiver's session of the batch that is running, so that a run after a crash can cancel it.
-  Future<String?> loadPendingRemoteSession(String fingerprint) async {
+  /// Receiver sessions of this app that may still be open on the receiver, which then refuses new ones
+  /// (it has no timeout). An id stays here until the receiver confirmed the cancel or the session completed.
+  Future<Set<String>> loadPendingRemoteSessions(String fingerprint) async {
     await _pending;
     final file = await _pendingFile(fingerprint);
     if (!file.existsSync()) {
-      return null;
+      return {};
     }
-    final id = (await file.readAsString()).trim();
-    return id.isEmpty ? null : id;
+    return (await file.readAsLines()).map((line) => line.trim()).where((line) => line.isNotEmpty).toSet();
   }
 
-  Future<void> savePendingRemoteSession(String fingerprint, String remoteSessionId) {
+  Future<void> addPendingRemoteSession(String fingerprint, String remoteSessionId) {
     return _enqueue(() async {
       final file = await _pendingFile(fingerprint);
       await file.parent.create(recursive: true);
-      await file.writeAsString(remoteSessionId, flush: true);
+      await file.writeAsString('$remoteSessionId\n', mode: FileMode.append, flush: true);
     });
   }
 
-  Future<void> clearPendingRemoteSession(String fingerprint) {
+  Future<void> removePendingRemoteSession(String fingerprint, String remoteSessionId) {
     return _enqueue(() async {
       final file = await _pendingFile(fingerprint);
-      if (file.existsSync()) {
+      if (!file.existsSync()) {
+        return;
+      }
+      final rest = (await file.readAsLines()).map((line) => line.trim()).where((line) => line.isNotEmpty && line != remoteSessionId);
+      if (rest.isEmpty) {
         await file.delete();
+      } else {
+        await file.writeAsString('${rest.join('\n')}\n', flush: true);
       }
     });
   }

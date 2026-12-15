@@ -46,13 +46,28 @@ class _FakeSender implements MediaBatchSender {
   final Completer<void>? block;
   final int confirmBeforeBlock;
 
+  /// The first batch leaves its receiver session open (its cancel did not arrive).
+  final bool leaveFirstSessionOpen;
+
+  /// Whether [cancelRemote] reaches the receiver.
+  bool cancelReachesReceiver = true;
+
   final batches = <List<String>>[];
   final canceledRemote = <String>[];
+  final _openRemoteSessions = <String>{};
   bool cancelCalled = false;
   final firstBatchStarted = Completer<void>();
   int _calls = 0;
 
-  _FakeSender({this.confirms = _all, this.error, this.unreadable = const {}, this.busyTimes = 0, this.block, this.confirmBeforeBlock = 0});
+  _FakeSender({
+    this.confirms = _all,
+    this.error,
+    this.unreadable = const {},
+    this.busyTimes = 0,
+    this.block,
+    this.confirmBeforeBlock = 0,
+    this.leaveFirstSessionOpen = false,
+  });
 
   static bool _all(String id) => true;
 
@@ -68,7 +83,7 @@ class _FakeSender implements MediaBatchSender {
     if (!firstBatchStarted.isCompleted) {
       firstBatchStarted.complete();
     }
-    if (_calls <= busyTimes) {
+    if (_calls <= busyTimes || _openRemoteSessions.isNotEmpty) {
       return const MediaBatchResult(error: 'recipientBusy', receiverBusy: true);
     }
     final unreadableHere = assets.map((a) => a.id).where(unreadable.contains).toSet();
@@ -77,6 +92,11 @@ class _FakeSender implements MediaBatchSender {
       return MediaBatchResult(unreadable: unreadableHere);
     }
     onRemoteSession?.call('remote-$_calls');
+    if (leaveFirstSessionOpen && batches.length == 1) {
+      onSent(readable.first.id);
+      _openRemoteSessions.add('remote-$_calls');
+      return MediaBatchResult(error: 'connection lost', unreadable: unreadableHere, remoteSessionClosed: false);
+    }
     if (block != null && batches.length == 1) {
       for (final asset in readable.take(confirmBeforeBlock)) {
         onSent(asset.id);
@@ -98,8 +118,13 @@ class _FakeSender implements MediaBatchSender {
   }
 
   @override
-  Future<void> cancelRemote(Device target, String remoteSessionId) async {
+  Future<bool> cancelRemote(Device target, String remoteSessionId) async {
     canceledRemote.add(remoteSessionId);
+    if (!cancelReachesReceiver) {
+      return false;
+    }
+    _openRemoteSessions.remove(remoteSessionId);
+    return true;
   }
 }
 
@@ -311,14 +336,14 @@ void main() {
   });
 
   test('a receiver session left by a killed app is cancelled before the run', () async {
-    await history.savePendingRemoteSession('PC', 'stale');
+    await history.addPendingRemoteSession('PC', 'stale');
     final sender = _FakeSender();
     final ref = container(_FakeLibrary(10), sender);
 
     await ref.notifier(sendAllMediaProvider).start(_device());
 
     expect(sender.canceledRemote, ['stale']);
-    expect(await history.loadPendingRemoteSession('PC'), isNull);
+    expect(await history.loadPendingRemoteSessions('PC'), isEmpty);
   });
 
   test('the receiver session is remembered while a batch runs', () async {
@@ -329,12 +354,12 @@ void main() {
     final run = ref.notifier(sendAllMediaProvider).start(_device());
     await sender.firstBatchStarted.future;
     await Future<void>.delayed(Duration.zero);
-    expect(await history.loadPendingRemoteSession('PC'), 'remote-1');
+    expect(await history.loadPendingRemoteSessions('PC'), {'remote-1'});
 
     ref.notifier(sendAllMediaProvider).pause();
     block.complete();
     await run;
-    expect(await history.loadPendingRemoteSession('PC'), isNull);
+    expect(await history.loadPendingRemoteSessions('PC'), isEmpty);
   });
 
   test('the transfer is kept alive for the whole run', () async {
@@ -344,5 +369,38 @@ void main() {
     await ref.notifier(sendAllMediaProvider).start(_device());
 
     expect(keepAlive.events, ['start', 'stop']);
+  });
+
+  test('a receiver session left open is cancelled again before the busy retry', () async {
+    final sender = _FakeSender(leaveFirstSessionOpen: true);
+    final ref = container(_FakeLibrary(150), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(sender.canceledRemote, ['remote-1']);
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.done);
+    expect(ref.read(sendAllMediaProvider).sent, 150 - 99);
+    expect(await history.loadPendingRemoteSessions('PC'), isEmpty);
+  });
+
+  test('a receiver session is remembered until its cancel arrives', () async {
+    final sender = _FakeSender(leaveFirstSessionOpen: true)..cancelReachesReceiver = false;
+    final ref = container(_FakeLibrary(150), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.error);
+    expect(await history.loadPendingRemoteSessions('PC'), {'remote-1'});
+  });
+
+  test('the log tells what happened', () async {
+    final sender = _FakeSender(busyTimes: 1);
+    final ref = container(_FakeLibrary(10), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    final log = ref.read(sendAllMediaProvider).log.join('\n');
+    expect(log, contains('ไม่ว่าง'));
+    expect(log, contains('ชุดที่ 1'));
   });
 }

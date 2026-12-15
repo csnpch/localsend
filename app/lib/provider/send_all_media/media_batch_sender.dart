@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:localsend_app/model/cross_file.dart';
 import 'package:localsend_app/provider/network/send_provider.dart';
 import 'package:localsend_app/util/native/cross_file_converters.dart';
@@ -26,7 +24,10 @@ class MediaBatchResult {
   /// Assets that could not be read and were not sent (e.g. deleted or only in the cloud).
   final Set<String> unreadable;
 
-  const MediaBatchResult({this.error, this.receiverBusy = false, this.unreadable = const {}});
+  /// False if the receiver may still hold the session: it ended early, and the cancel did not reach the receiver.
+  final bool remoteSessionClosed;
+
+  const MediaBatchResult({this.error, this.receiverBusy = false, this.unreadable = const {}, this.remoteSessionClosed = true});
 }
 
 /// Sends one batch of media to a device.
@@ -43,8 +44,9 @@ abstract class MediaBatchSender {
   /// Cancels the running batch, if any; a batch still being prepared does not start.
   void cancel();
 
-  /// Tells [target] to drop a session of an earlier run, e.g. one left open by a crash.
-  Future<void> cancelRemote(Device target, String remoteSessionId);
+  /// Tells [target] to drop a session of an earlier batch, e.g. one left open by a crash.
+  /// Returns whether the receiver was reached.
+  Future<bool> cancelRemote(Device target, String remoteSessionId);
 }
 
 /// Sends a batch as one ordinary background session of [sendProvider].
@@ -53,6 +55,7 @@ class SessionMediaBatchSender implements MediaBatchSender {
   final Future<CrossFile> Function(AssetEntity asset) _converter;
   String? _runningSessionId;
   bool _cancelRequested = false;
+  Future<bool>? _cancelEnd;
 
   SessionMediaBatchSender(this._ref, {Future<CrossFile> Function(AssetEntity asset)? converter})
     : _converter = converter ?? CrossFileConverters.convertAssetEntity;
@@ -65,6 +68,7 @@ class SessionMediaBatchSender implements MediaBatchSender {
     void Function(String remoteSessionId)? onRemoteSession,
   }) async {
     _cancelRequested = false;
+    _cancelEnd = null;
     final files = <CrossFile>[];
     final unreadable = <String>{};
     for (final asset in assets) {
@@ -102,10 +106,16 @@ class SessionMediaBatchSender implements MediaBatchSender {
       );
     } catch (e) {
       _logger.warning('Batch failed', e);
-      await sendNotifier.endSession(sessionId);
-      return MediaBatchResult(error: e.toString(), unreadable: unreadable);
+      final closed = await sendNotifier.endSession(sessionId);
+      return MediaBatchResult(error: e.toString(), unreadable: unreadable, remoteSessionClosed: closed);
     } finally {
       _runningSessionId = null;
+    }
+
+    final cancelEnd = _cancelEnd;
+    if (cancelEnd != null) {
+      // Paused: the session was ended by [cancel].
+      return MediaBatchResult(error: 'canceled', unreadable: unreadable, remoteSessionClosed: await cancelEnd);
     }
 
     // A fully successful background session has closed itself.
@@ -115,11 +125,12 @@ class SessionMediaBatchSender implements MediaBatchSender {
     }
     // Ending it also tells the receiver, which otherwise keeps waiting for the files that were not sent
     // and refuses the next batch as busy.
-    await sendNotifier.endSession(sessionId);
+    final closed = await sendNotifier.endSession(sessionId);
     return MediaBatchResult(
       error: session.errorMessage ?? session.status.name,
       receiverBusy: session.status == SessionStatus.recipientBusy,
       unreadable: unreadable,
+      remoteSessionClosed: closed,
     );
   }
 
@@ -128,12 +139,12 @@ class SessionMediaBatchSender implements MediaBatchSender {
     _cancelRequested = true;
     final sessionId = _runningSessionId;
     if (sessionId != null) {
-      unawaited(_ref.notifier(sendProvider).endSession(sessionId));
+      _cancelEnd = _ref.notifier(sendProvider).endSession(sessionId);
     }
   }
 
   @override
-  Future<void> cancelRemote(Device target, String remoteSessionId) {
+  Future<bool> cancelRemote(Device target, String remoteSessionId) {
     return _ref.notifier(sendProvider).cancelRemoteSession(target, remoteSessionId);
   }
 }

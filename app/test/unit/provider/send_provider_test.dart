@@ -88,8 +88,13 @@ class _HttpClient extends Fake implements RsHttpClient {
     return prepareUploadResponse.future;
   }
 
+  bool failCancel = false;
+
   @override
   Future<void> cancel({required ProtocolType protocol, required String ip, required int port, required String sessionId}) async {
+    if (failCancel) {
+      throw Exception('unreachable');
+    }
     canceledSessions.add(sessionId);
   }
 }
@@ -216,7 +221,7 @@ void main() {
     await session;
     expect(ref.read(sendProvider)['local']!.status, SessionStatus.finishedWithErrors);
 
-    await ref.notifier(sendProvider).endSession('local');
+    expect(await ref.notifier(sendProvider).endSession('local'), isTrue);
 
     expect(client.canceledSessions, ['remote-session']);
     expect(ref.read(sendProvider), isEmpty);
@@ -227,9 +232,35 @@ void main() {
     final ref = _createContainer(client);
     addTearDown(ref.disposeContainer);
 
-    await ref.notifier(sendProvider).cancelRemoteSession(_createDevice(fingerprint: 'target'), 'old-remote');
+    final delivered = await ref.notifier(sendProvider).cancelRemoteSession(_createDevice(fingerprint: 'target'), 'old-remote');
 
     expect(client.canceledSessions, ['old-remote']);
+    expect(delivered, isTrue);
+  });
+
+  test('cancelRemoteSession reports a cancel that did not reach the receiver', () async {
+    final client = _HttpClient()..failCancel = true;
+    final ref = _createContainer(client);
+    addTearDown(ref.disposeContainer);
+
+    final delivered = await ref.notifier(sendProvider).cancelRemoteSession(_createDevice(fingerprint: 'target'), 'old-remote');
+
+    expect(delivered, isFalse);
+  });
+
+  test('endSession reports a cancel that did not reach the receiver', () async {
+    final client = _HttpClient()..failCancel = true;
+    final events = StreamController<HttpUploadEvent>();
+    final ref = _createContainer(client, uploadEvents: events.stream);
+    addTearDown(ref.disposeContainer);
+
+    final (:session) = await _startAcceptedSession(ref, client);
+    events.addError(Exception('connection lost'));
+    await events.close();
+    await session;
+
+    expect(await ref.notifier(sendProvider).endSession('local'), isFalse);
+    expect(ref.read(sendProvider), isEmpty);
   });
 
   test('uses the given session id', () async {

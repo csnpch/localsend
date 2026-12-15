@@ -103,6 +103,7 @@ class _Progress extends StatelessWidget {
           onPressed: state.status == SendAllMediaStatus.pausing ? null : () => context.ref.notifier(sendAllMediaProvider).pause(),
           child: const Text('หยุดชั่วคราว'),
         ),
+        _Log(lines: state.log),
       ],
     );
   }
@@ -170,7 +171,37 @@ class _Idle extends StatelessWidget {
             ),
           ),
         ],
+        _Log(lines: state.log),
       ],
+    );
+  }
+}
+
+/// The run's log, newest first.
+class _Log extends StatelessWidget {
+  final List<String> lines;
+
+  const _Log({required this.lines});
+
+  @override
+  Widget build(BuildContext context) {
+    if (lines.isEmpty) {
+      return const SizedBox();
+    }
+    final style = Theme.of(context).textTheme.bodySmall;
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        title: const Text('บันทึกการส่ง'),
+        children: [
+          for (final line in lines.reversed.take(30))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(line, style: style),
+            ),
+        ],
+      ),
     );
   }
 }

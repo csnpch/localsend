@@ -11,6 +11,8 @@ final _logger = Logger('SendAllMedia');
 /// The number of files sent per session.
 const sendAllMediaBatchSize = 100;
 
+const _maxLogLines = 100;
+
 /// How often a batch is retried while the receiver is still busy, e.g. finishing the previous session.
 const sendAllMediaBusyRetries = 5;
 
@@ -26,6 +28,9 @@ class SendAllMediaState {
   final String? errorMessage;
   final bool limitedAccess;
 
+  /// What happened, newest last, for troubleshooting.
+  final List<String> log;
+
   const SendAllMediaState({
     this.status = SendAllMediaStatus.idle,
     this.target,
@@ -35,6 +40,7 @@ class SendAllMediaState {
     this.batch = 0,
     this.errorMessage,
     this.limitedAccess = false,
+    this.log = const [],
   });
 
   bool get isActive => const {SendAllMediaStatus.loading, SendAllMediaStatus.running, SendAllMediaStatus.pausing}.contains(status);
@@ -48,6 +54,7 @@ class SendAllMediaState {
     int? batch,
     String? Function()? errorMessage,
     bool? limitedAccess,
+    List<String>? log,
   }) {
     return SendAllMediaState(
       status: status ?? this.status,
@@ -58,6 +65,7 @@ class SendAllMediaState {
       batch: batch ?? this.batch,
       errorMessage: errorMessage != null ? errorMessage() : this.errorMessage,
       limitedAccess: limitedAccess ?? this.limitedAccess,
+      log: log ?? this.log,
     );
   }
 }
@@ -96,22 +104,20 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
     final sender = ref.read(mediaBatchSenderProvider);
     final fingerprint = target.fingerprint;
 
-    state = SendAllMediaState(status: SendAllMediaStatus.loading, target: target);
+    state = SendAllMediaState(status: SendAllMediaStatus.loading, target: target, log: state.log);
+    _log('เริ่มส่งไป ${target.alias}');
 
     try {
-      // A batch interrupted by a crash leaves its session open on the receiver, which then refuses new ones.
-      final stale = await history.loadPendingRemoteSession(fingerprint);
-      if (stale != null) {
-        await sender.cancelRemote(target, stale);
-        await history.clearPendingRemoteSession(fingerprint);
-      }
+      // A batch interrupted by a crash or a lost connection leaves its session open on the receiver,
+      // which then refuses every new one until it is cancelled (it has no timeout).
+      await _cancelOpenRemoteSessions(target);
 
       final all = await library.loadAll();
       final sent = await history.load(fingerprint);
       final skipped = <String>{};
 
       if (_pauseRequested) {
-        state = state.copyWith(status: SendAllMediaStatus.paused);
+        _setPaused();
         return;
       }
 
@@ -121,17 +127,19 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
         sent: all.where((a) => sent.contains(a.id)).length,
         limitedAccess: library.lastLoadWasLimited,
       );
+      _log('พบ ${all.length} ไฟล์ ส่งแล้ว ${state.sent}');
 
       var busyRetries = 0;
       while (true) {
         if (_pauseRequested) {
-          state = state.copyWith(status: SendAllMediaStatus.paused);
+          _setPaused();
           return;
         }
 
         final next = all.where((a) => !sent.contains(a.id) && !skipped.contains(a.id)).take(sendAllMediaBatchSize).toList();
         if (next.isEmpty) {
           state = state.copyWith(status: SendAllMediaStatus.done);
+          _log('ส่งครบแล้ว');
           return;
         }
 
@@ -140,10 +148,14 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
         }
         final confirmed = <String>{};
         final writes = <Future<void>>[];
+        String? remoteSessionId;
         final result = await sender.send(
           target: target,
           assets: next,
-          onRemoteSession: (remoteSessionId) => writes.add(history.savePendingRemoteSession(fingerprint, remoteSessionId)),
+          onRemoteSession: (id) {
+            remoteSessionId = id;
+            writes.add(history.addPendingRemoteSession(fingerprint, id));
+          },
           onSent: (id) {
             if (!confirmed.add(id)) {
               return;
@@ -154,21 +166,39 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
           },
         );
         await Future.wait(writes);
-        // The sender has ended the session with the receiver.
-        await history.clearPendingRemoteSession(fingerprint);
+        final remoteId = remoteSessionId;
+        if (remoteId != null) {
+          if (result.remoteSessionClosed) {
+            await history.removePendingRemoteSession(fingerprint, remoteId);
+          } else {
+            _log('ชุดที่ ${state.batch}: ยกเลิก session บนเครื่องปลายทางไม่สำเร็จ จะลองใหม่');
+          }
+        }
+        _log(
+          'ชุดที่ ${state.batch}: ส่งได้ ${confirmed.length}/${next.length}'
+          '${result.unreadable.isEmpty ? '' : ' อ่านไม่ได้ ${result.unreadable.length}'}'
+          '${result.error == null ? '' : ' (${result.error})'}',
+        );
 
         if (_pauseRequested) {
-          state = state.copyWith(status: SendAllMediaStatus.paused);
+          _setPaused();
           return;
         }
 
         if (result.receiverBusy && confirmed.isEmpty) {
           if (busyRetries < sendAllMediaBusyRetries) {
             busyRetries++;
+            _log('เครื่องปลายทางไม่ว่าง ลองใหม่ครั้งที่ $busyRetries');
+            // The receiver may still hold a session of ours whose cancel did not arrive.
+            await _cancelOpenRemoteSessions(target);
             await Future<void>.delayed(busyRetryDelay);
             continue;
           }
-          state = state.copyWith(status: SendAllMediaStatus.error, errorMessage: () => 'เครื่องปลายทางไม่ว่าง (${result.error})');
+          state = state.copyWith(
+            status: SendAllMediaStatus.error,
+            errorMessage: () => 'เครื่องปลายทางไม่ว่าง (${result.error}) ถ้ายังเป็นอยู่ ให้ปิดแล้วเปิด LocalSend บนเครื่องปลายทางใหม่',
+          );
+          _log('หยุด: เครื่องปลายทางไม่ว่าง');
           return;
         }
         busyRetries = 0;
@@ -179,13 +209,42 @@ class SendAllMediaNotifier extends Notifier<SendAllMediaState> {
         final allUnreadable = result.unreadable.length == next.length;
         if (confirmed.isEmpty && !allUnreadable) {
           state = state.copyWith(status: SendAllMediaStatus.error, errorMessage: () => result.error ?? 'ส่งไม่สำเร็จ');
+          _log('หยุด: ${result.error ?? 'ส่งไม่สำเร็จ'}');
           return;
         }
       }
     } catch (e, st) {
       _logger.warning('Send all media failed', e, st);
       state = state.copyWith(status: SendAllMediaStatus.error, errorMessage: () => e.toString());
+      _log('หยุด: $e');
     }
+  }
+
+  /// Cancels the receiver sessions of ours that may still be open; keeps those the receiver did not confirm.
+  Future<void> _cancelOpenRemoteSessions(Device target) async {
+    final history = ref.read(sendHistoryStoreProvider);
+    final sender = ref.read(mediaBatchSenderProvider);
+    for (final id in await history.loadPendingRemoteSessions(target.fingerprint)) {
+      if (await sender.cancelRemote(target, id)) {
+        await history.removePendingRemoteSession(target.fingerprint, id);
+        _log('ยกเลิก session ที่ค้างบนเครื่องปลายทางแล้ว');
+      } else {
+        _log('ยกเลิก session ที่ค้างบนเครื่องปลายทางไม่สำเร็จ');
+      }
+    }
+  }
+
+  void _setPaused() {
+    state = state.copyWith(status: SendAllMediaStatus.paused);
+    _log('หยุดชั่วคราว');
+  }
+
+  void _log(String message) {
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    final line = '${two(now.hour)}:${two(now.minute)}:${two(now.second)} $message';
+    final log = [...state.log, line];
+    state = state.copyWith(log: log.length > _maxLogLines ? log.sublist(log.length - _maxLogLines) : log);
   }
 
   void pause() {

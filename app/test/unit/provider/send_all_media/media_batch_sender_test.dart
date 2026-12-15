@@ -21,6 +21,7 @@ class _FakeSendNotifier extends SendNotifier {
   String? remoteSessionId;
   bool confirmAll = true;
   Completer<void>? block;
+  bool cancelDelivered = true;
 
   final startedFiles = <List<CrossFile>>[];
   final endedSessions = <String>[];
@@ -74,9 +75,10 @@ class _FakeSendNotifier extends SendNotifier {
   }
 
   @override
-  Future<void> endSession(String sessionId) async {
+  Future<bool> endSession(String sessionId) async {
     endedSessions.add(sessionId);
     state = {...state}..remove(sessionId);
+    return cancelDelivered;
   }
 }
 
@@ -150,6 +152,7 @@ void main() {
     expect(remote, ['r1']);
     expect(result.error, isNull);
     expect(result.receiverBusy, isFalse);
+    expect(result.remoteSessionClosed, isTrue);
     expect(notifier.endedSessions, isEmpty);
   });
 
@@ -160,8 +163,18 @@ void main() {
     final result = await sender().send(target: _device(), assets: [_asset('1')], onSent: (_) {});
 
     expect(result.error, 'connection lost');
+    expect(result.remoteSessionClosed, isTrue);
     expect(notifier.endedSessions, hasLength(1));
     expect(ref.read(sendProvider), isEmpty);
+  });
+
+  test('a cancel that did not reach the receiver is reported', () async {
+    notifier.leaveStatus = SessionStatus.finishedWithErrors;
+    notifier.cancelDelivered = false;
+
+    final result = await sender().send(target: _device(), assets: [_asset('1')], onSent: (_) {});
+
+    expect(result.remoteSessionClosed, isFalse);
   });
 
   test('a busy receiver is reported', () async {

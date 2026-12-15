@@ -820,28 +820,31 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
 
   /// Like [cancelSession], but completes once the receiver has been told,
   /// so that a following session is not refused because this one is still open there.
-  Future<void> endSession(String sessionId) async {
+  /// Returns false if the receiver could not be reached: it then keeps the session open.
+  Future<bool> endSession(String sessionId) async {
     final sessionState = state[sessionId];
     if (sessionState == null) {
-      return;
+      return true;
     }
     _cancelRunningRequests(sessionState);
     closeSession(sessionId);
     final remoteSessionId = sessionState.remoteSessionId;
-    if (remoteSessionId != null) {
-      await _notifyReceiverCancel(sessionState.target, remoteSessionId);
+    if (remoteSessionId == null) {
+      return true;
     }
+    return _notifyReceiverCancel(sessionState.target, remoteSessionId);
   }
 
   /// Tells [target] to drop its session [remoteSessionId], e.g. one left open by an app that was killed.
-  /// Errors are only logged.
-  Future<void> cancelRemoteSession(Device target, String remoteSessionId) {
+  /// Returns whether the receiver was reached.
+  Future<bool> cancelRemoteSession(Device target, String remoteSessionId) {
     return _notifyReceiverCancel(target, remoteSessionId);
   }
 
   /// Tells [target] that its session [remoteSessionId] is canceled.
   /// Errors are only logged.
-  Future<void> _notifyReceiverCancel(Device target, String remoteSessionId) async {
+  /// Returns whether the receiver was reached.
+  Future<bool> _notifyReceiverCancel(Device target, String remoteSessionId) async {
     try {
       await ref
           .read(httpProvider)
@@ -852,8 +855,10 @@ class SendNotifier extends Notifier<Map<String, SendSessionState>> {
             port: target.port,
             sessionId: remoteSessionId,
           );
+      return true;
     } catch (e) {
       _logger.warning('Error while canceling session', e);
+      return false;
     }
   }
 

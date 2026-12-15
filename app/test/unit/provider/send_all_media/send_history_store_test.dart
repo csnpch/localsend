@@ -78,15 +78,17 @@ void main() {
     expect(await store.load('AB'), {'1', '2', '4'});
   });
 
-  test('pending remote session per device', () async {
-    expect(await store.loadPendingRemoteSession('AB'), isNull);
+  test('pending remote sessions per device', () async {
+    expect(await store.loadPendingRemoteSessions('AB'), isEmpty);
 
-    await store.savePendingRemoteSession('AB', 'r1');
-    expect(await store.loadPendingRemoteSession('AB'), 'r1');
-    expect(await store.loadPendingRemoteSession('CD'), isNull);
+    await store.addPendingRemoteSession('AB', 'r1');
+    await store.addPendingRemoteSession('AB', 'r2');
+    expect(await store.loadPendingRemoteSessions('AB'), {'r1', 'r2'});
+    expect(await store.loadPendingRemoteSessions('CD'), isEmpty);
     expect(await store.load('AB'), isEmpty);
 
-    await store.clearPendingRemoteSession('AB');
-    expect(await store.loadPendingRemoteSession('AB'), isNull);
+    await store.removePendingRemoteSession('AB', 'r1');
+    expect(await store.loadPendingRemoteSessions('AB'), {'r2'});
+    expect(await SendHistoryStore(() async => dir).loadPendingRemoteSessions('AB'), {'r2'});
   });
 }
