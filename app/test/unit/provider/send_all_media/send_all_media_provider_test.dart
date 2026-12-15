@@ -1,0 +1,235 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:localsend_app/provider/send_all_media/media_batch_sender.dart';
+import 'package:localsend_app/provider/send_all_media/media_library.dart';
+import 'package:localsend_app/provider/send_all_media/send_all_media_provider.dart';
+import 'package:localsend_app/provider/send_all_media/send_history_store.dart';
+import 'package:localsend_isolates/model/device.dart';
+import 'package:refena_flutter/refena_flutter.dart';
+import 'package:test/test.dart';
+import 'package:wechat_assets_picker/wechat_assets_picker.dart';
+
+class _FakeLibrary implements MediaLibrary {
+  final List<AssetEntity> assets;
+  final Object? error;
+
+  _FakeLibrary(int count, {this.error}) : assets = [for (var i = 0; i < count; i++) AssetEntity(id: '$i', typeInt: 1, width: 1, height: 1)];
+
+  @override
+  bool get lastLoadWasLimited => false;
+
+  @override
+  Future<List<AssetEntity>> loadAll() async {
+    if (error != null) {
+      throw error!;
+    }
+    return assets;
+  }
+}
+
+class _FakeSender implements MediaBatchSender {
+  /// Decides whether the receiver confirms an asset id.
+  final bool Function(String id) confirms;
+
+  /// Returned as the session error.
+  final String? error;
+
+  /// When set, the first batch confirms [confirmBeforeBlock] ids and then waits for this.
+  final Completer<void>? block;
+  final int confirmBeforeBlock;
+
+  final batches = <List<String>>[];
+  bool cancelCalled = false;
+  final firstBatchStarted = Completer<void>();
+
+  _FakeSender({this.confirms = _all, this.error, this.block, this.confirmBeforeBlock = 0});
+
+  static bool _all(String id) => true;
+
+  @override
+  Future<String?> send({required Device target, required List<AssetEntity> assets, required void Function(String assetId) onSent}) async {
+    batches.add(assets.map((a) => a.id).toList());
+    if (!firstBatchStarted.isCompleted) {
+      firstBatchStarted.complete();
+    }
+    if (block != null && batches.length == 1) {
+      for (final asset in assets.take(confirmBeforeBlock)) {
+        onSent(asset.id);
+      }
+      await block!.future;
+      return 'canceled';
+    }
+    for (final asset in assets) {
+      if (confirms(asset.id)) {
+        onSent(asset.id);
+      }
+    }
+    return error;
+  }
+
+  @override
+  void cancel() {
+    cancelCalled = true;
+  }
+}
+
+Device _device() {
+  return Device(
+    signalingId: null,
+    ip: '192.168.1.2',
+    version: '2.1',
+    port: 53317,
+    https: true,
+    fingerprint: 'PC',
+    alias: 'PC',
+    deviceModel: 'Windows',
+    deviceType: DeviceType.desktop,
+    download: false,
+    channels: [HttpChannel(host: '192.168.1.2', port: 53317, https: true)],
+  );
+}
+
+void main() {
+  late Directory dir;
+  late SendHistoryStore history;
+
+  setUp(() {
+    dir = Directory.systemTemp.createTempSync('send_all_media_test');
+    history = SendHistoryStore(() async => dir);
+  });
+
+  tearDown(() {
+    dir.deleteSync(recursive: true);
+  });
+
+  RefenaContainer container(MediaLibrary library, MediaBatchSender sender) {
+    final ref = RefenaContainer(
+      overrides: [
+        mediaLibraryProvider.overrideWithValue(library),
+        mediaBatchSenderProvider.overrideWithValue(sender),
+        sendHistoryStoreProvider.overrideWithValue(history),
+      ],
+    );
+    addTearDown(ref.disposeContainer);
+    return ref;
+  }
+
+  test('sends everything in batches of 100, oldest first', () async {
+    final sender = _FakeSender();
+    final ref = container(_FakeLibrary(250), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(sender.batches.map((b) => b.length), [100, 100, 50]);
+    expect(sender.batches.expand((b) => b), [for (var i = 0; i < 250; i++) '$i']);
+    final state = ref.read(sendAllMediaProvider);
+    expect(state.status, SendAllMediaStatus.done);
+    expect(state.sent, 250);
+    expect(state.total, 250);
+    expect(await history.load('PC'), hasLength(250));
+  });
+
+  test('resumes after the already sent ids', () async {
+    for (var i = 0; i < 150; i++) {
+      await history.markSent('PC', '$i');
+    }
+    final sender = _FakeSender();
+    final ref = container(_FakeLibrary(250), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(sender.batches, hasLength(1));
+    expect(sender.batches.single.first, '150');
+    expect(ref.read(sendAllMediaProvider).sent, 250);
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.done);
+  });
+
+  test('does not retry failed ids in the same run', () async {
+    final sender = _FakeSender(confirms: (id) => id != '5');
+    final ref = container(_FakeLibrary(250), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    final state = ref.read(sendAllMediaProvider);
+    expect(state.status, SendAllMediaStatus.done);
+    expect(sender.batches.expand((b) => b).where((id) => id == '5'), hasLength(1));
+    expect(state.failedThisRun, 1);
+    expect(await history.load('PC'), isNot(contains('5')));
+  });
+
+  test('stops with the error when a batch confirms nothing', () async {
+    final sender = _FakeSender(confirms: (_) => false, error: 'declined');
+    final ref = container(_FakeLibrary(250), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    final state = ref.read(sendAllMediaProvider);
+    expect(state.status, SendAllMediaStatus.error);
+    expect(state.errorMessage, 'declined');
+    expect(sender.batches, hasLength(1));
+  });
+
+  test('pause cancels the running batch and keeps confirmed ids', () async {
+    final block = Completer<void>();
+    final sender = _FakeSender(block: block, confirmBeforeBlock: 10);
+    final ref = container(_FakeLibrary(250), sender);
+
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await sender.firstBatchStarted.future;
+    ref.notifier(sendAllMediaProvider).pause();
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.pausing);
+    expect(sender.cancelCalled, isTrue);
+
+    block.complete();
+    await run;
+
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.paused);
+    expect(sender.batches, hasLength(1));
+    expect(await history.load('PC'), {for (var i = 0; i < 10; i++) '$i'});
+  });
+
+  test('start while running is ignored', () async {
+    final block = Completer<void>();
+    final sender = _FakeSender(block: block);
+    final ref = container(_FakeLibrary(250), sender);
+
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await sender.firstBatchStarted.future;
+    await ref.notifier(sendAllMediaProvider).start(_device());
+    expect(sender.batches, hasLength(1));
+
+    ref.notifier(sendAllMediaProvider).pause();
+    block.complete();
+    await run;
+  });
+
+  test('permission denied', () async {
+    final sender = _FakeSender();
+    final ref = container(_FakeLibrary(0, error: const MediaPermissionException()), sender);
+
+    await ref.notifier(sendAllMediaProvider).start(_device());
+
+    expect(ref.read(sendAllMediaProvider).status, SendAllMediaStatus.error);
+    expect(sender.batches, isEmpty);
+  });
+
+  test('a new run after pause starts with the unsent files', () async {
+    final block = Completer<void>();
+    final first = _FakeSender(block: block, confirmBeforeBlock: 10);
+    final ref = container(_FakeLibrary(30), first);
+
+    final run = ref.notifier(sendAllMediaProvider).start(_device());
+    await first.firstBatchStarted.future;
+    ref.notifier(sendAllMediaProvider).pause();
+    block.complete();
+    await run;
+
+    final second = _FakeSender();
+    final ref2 = container(_FakeLibrary(30), second);
+    await ref2.notifier(sendAllMediaProvider).start(_device());
+
+    expect(second.batches.single.first, '10');
+    expect(ref2.read(sendAllMediaProvider).sent, 30);
+  });
+}
